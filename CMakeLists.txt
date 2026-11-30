@@ -97,6 +97,9 @@ endif()
 
 configure_file(cmake/build_config.hpp.in "${CMAKE_CURRENT_BINARY_DIR}/generated/mka/audio/build_config.hpp" @ONLY)
 add_library(mka-core-audio)
+if(MKA_BUILD_TESTS)
+    target_compile_definitions(mka-core-audio PRIVATE MKA_CORE_TESTING=1)
+endif()
 target_include_directories(mka-core-audio PUBLIC
     "$<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/generated>"
     "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")

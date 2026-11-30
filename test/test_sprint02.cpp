@@ -30,6 +30,7 @@ public:
     std::jthread worker;
     bool reserved = false;
     unsigned openCalls = 0;
+    using Backend::dispatcherStopTokenForTest;
     void failStream() noexcept { notifyXRun(); notifyFailed(); }
     void reportXRun() noexcept { notifyXRun(); }
     void reportRealtime(bool yes) noexcept { notifyRealtime(yes); }
@@ -272,19 +273,25 @@ TEST(Sprint02Shutdown, StopJoinsInFlightHandlerAndCancelsRemainingDelivery) {
     }, &gate));
     ASSERT_TRUE(b.open(testEndpointConfig()));
     ASSERT_TRUE(b.start());
+    const auto stopToken = b.dispatcherStopTokenForTest();
     b.reportXRun();
     const auto deadline = std::chrono::steady_clock::now() + 2s;
-    while (!gate.entered.load() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+    while (!gate.entered.load() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(1ms);
     // Queue the failure only after the XRun handler has started.
     b.failStream();
     std::atomic<bool> stopped{false};
     std::thread control([&] { stopped = b.stop().has_value(); });
-    std::this_thread::sleep_for(20ms);
+    const auto stopDeadline = std::chrono::steady_clock::now() + 2s;
+    while (!stopToken.stop_requested() && std::chrono::steady_clock::now() < stopDeadline)
+        std::this_thread::sleep_for(1ms);
+    const bool stopRequested = stopToken.stop_requested();
     const bool waitedForHandler = !stopped.load();
     gate.release = true;
     gate.release.notify_one();
     control.join();
     EXPECT_TRUE(gate.entered.load());
+    EXPECT_TRUE(stopRequested);
     EXPECT_TRUE(waitedForHandler);
     EXPECT_TRUE(stopped.load());
     EXPECT_EQ(gate.failures.load(), 0);

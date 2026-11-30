@@ -318,6 +318,12 @@ export namespace mka::audio::core {
             }
 
         protected:
+#ifdef MKA_CORE_TESTING
+            [[nodiscard]] std::stop_token dispatcherStopTokenForTest() const noexcept {
+                return dispatcher_.get_stop_token();
+            }
+#endif
+
             // Derived destructors must join event delivery before destroying their
             // resources, then quiesce native audio before releasing buffers.
             void stopDispatcher() noexcept {
