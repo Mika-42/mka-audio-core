@@ -33,15 +33,16 @@ outside the audio callback, which uses preallocated buffers.
 | Linux | JACK | Supported |
 | Linux | PipeWire | Supported |
 | Linux | PulseAudio | Supported |
-| Windows | WASAPI (shared mode) | Supported |
+| Windows | WASAPI (shared mode) | Implemented, operational validation in progress |
 | Windows | WASAPI (exclusive mode) | Not yet supported |
 | Windows | ASIO | Planned |
 | Windows | DirectSound | Planned |
 | Windows | WMME | Planned |
-| macOS | Core Audio | Planned |
+| macOS | CoreAudio | Implemented, operational validation in progress |
 
-Planned backends are not yet supported. Available input/output modes and formats
-depend on the backend and device.
+The [backend support matrix](docs/backend-support.md) lists supported transport
+formats, directions, duplex constraints and platform validation. Windows and macOS
+implementations have CI coverage. Full operational validation is still in progress.
 
 ## Documentation
 
@@ -53,3 +54,8 @@ and hands-on audio tests, see:
 - [Windows WASAPI validation](docs/sprint05-validation.md)
 - [Manual ALSA audio tests](docs/manual-alsa.md)
 - [Manual WASAPI audio tests](docs/manual-wasapi.md)
+- [CoreAudio validation](docs/sprint06-validation.md)
+- [CMake installation and validation](docs/sprint07-validation.md)
+- [DSP example](examples/README.md)
+- [V1 packaging](docs/release-v1.md)
+- [Optional backend and diagnostics studies](docs/studies/README.md)
