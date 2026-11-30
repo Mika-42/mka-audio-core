@@ -36,7 +36,7 @@ outside the audio callback, which uses preallocated buffers.
 | Windows | WASAPI (shared mode) | Implemented, operational validation in progress |
 | Windows | WASAPI (exclusive mode) | Not yet supported |
 | Windows | ASIO | Planned |
-| Windows | DirectSound | Planned |
+| Windows | DirectSound | Optional module, native audio streaming pending |
 | Windows | WMME | Planned |
 | macOS | CoreAudio | Implemented, operational validation in progress |
 
@@ -54,6 +54,7 @@ and hands-on audio tests, see:
 - [Windows WASAPI validation](docs/sprint05-validation.md)
 - [Manual ALSA audio tests](docs/manual-alsa.md)
 - [Manual WASAPI audio tests](docs/manual-wasapi.md)
+- [DirectSound module](docs/directsound.md)
 - [CoreAudio validation](docs/sprint06-validation.md)
 - [CMake installation and validation](docs/sprint07-validation.md)
 - [DSP example](examples/README.md)

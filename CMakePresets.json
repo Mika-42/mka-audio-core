@@ -24,7 +24,8 @@
         "MKA_SANITIZER": "none",
         "MKA_ENABLE_COVERAGE": "OFF",
         "MKA_BUILD_WASAPI": "OFF",
-        "MKA_BUILD_COREAUDIO": "OFF"
+        "MKA_BUILD_COREAUDIO": "OFF",
+        "MKA_BUILD_DIRECTSOUND": "OFF"
       }
     },
     {
@@ -78,6 +79,14 @@
       "displayName": "MSVC AddressSanitizer WASAPI tests",
       "cacheVariables": {
         "MKA_SANITIZER": "address"
+      }
+    },
+    {
+      "name": "windows-directsound",
+      "inherits": "windows-core",
+      "displayName": "Windows DirectSound without WASAPI or ASIO",
+      "cacheVariables": {
+        "MKA_BUILD_DIRECTSOUND": "ON"
       }
     },
     {
@@ -138,6 +147,10 @@
     {
       "name": "windows-wasapi-asan",
       "configurePreset": "windows-wasapi-asan"
+    },
+    {
+      "name": "windows-directsound",
+      "configurePreset": "windows-directsound"
     },
     {
       "name": "macos-core",
@@ -260,6 +273,22 @@
       },
       "environment": {
         "ASAN_OPTIONS": "halt_on_error=1"
+      }
+    },
+    {
+      "name": "windows-directsound",
+      "configurePreset": "windows-directsound",
+      "output": {
+        "outputOnFailure": true
+      },
+      "filter": {
+        "include": {
+          "label": "unit"
+        }
+      },
+      "execution": {
+        "noTestsAction": "error",
+        "jobs": 2
       }
     },
     {

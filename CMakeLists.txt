@@ -48,6 +48,11 @@ if(MKA_BUILD_WASAPI AND NOT WIN32)
 endif()
 
 
+option(MKA_BUILD_DIRECTSOUND "Build the optional Windows DirectSound backend" OFF)
+if(MKA_BUILD_DIRECTSOUND AND NOT WIN32)
+    message(FATAL_ERROR "MKA_BUILD_DIRECTSOUND requires a Windows target and Windows SDK")
+endif()
+
 if(APPLE AND CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang")
     message(FATAL_ERROR "CMake named C++ modules require upstream LLVM clang++ and clang-scan-deps on macOS; install llvm with Homebrew and set CXX=$(brew --prefix llvm)/bin/clang++")
 endif()
@@ -521,6 +526,23 @@ if(MKA_BUILD_WASAPI)
             target_sources(mka-audio-wasapi-tests PRIVATE test/windows/rt_alloc.cpp test/windows/test_rt.cpp)
         endif()
         gtest_discover_tests(mka-audio-wasapi-tests TEST_PREFIX "wasapi.")
+    endif()
+endif()
+
+if(MKA_BUILD_DIRECTSOUND)
+    add_library(mka-audio-directsound)
+    target_sources(mka-audio-directsound PUBLIC FILE_SET CXX_MODULES BASE_DIRS src FILES
+        src/backend/windows/ds.cppm src/backend/windows/ds_compat.cppm)
+    target_link_libraries(mka-audio-directsound PRIVATE mka-core-audio dsound dxguid)
+    target_compile_features(mka-audio-directsound PUBLIC cxx_std_${MKA_CXX_STANDARD})
+    target_compile_definitions(mka-audio-directsound PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN DIRECTSOUND_VERSION=0x0800)
+    if(MKA_BUILD_TESTS)
+        target_compile_definitions(mka-audio-directsound PRIVATE MKA_DIRECTSOUND_TESTING=1)
+        add_executable(mka-audio-directsound-tests test/windows/directsound/test_module.cpp
+            test/windows/directsound/test_sdk.cpp test/windows/directsound/test_host.cpp)
+        target_link_libraries(mka-audio-directsound-tests PRIVATE mka-audio-directsound GTest::gtest_main)
+        target_compile_definitions(mka-audio-directsound-tests PRIVATE MKA_DIRECTSOUND_TESTING=1 NOMINMAX WIN32_LEAN_AND_MEAN DIRECTSOUND_VERSION=0x0800)
+        gtest_discover_tests(mka-audio-directsound-tests TEST_PREFIX "directsound.")
     endif()
 endif()
 

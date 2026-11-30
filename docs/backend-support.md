@@ -23,7 +23,7 @@ native capabilities, with explicit `Result` errors and no silent approximation.
 | CoreAudio | macOS / `mka::coreaudio` | input, output, same-device/clock duplex | packed native virtual Float32, planar or interleaved | native frame size, checked exactly; bounded callback frames | Unknown (HAL owns the thread) |
 | ASIO | Windows identifier only | unimplemented | none | none | none |
 | WMME | Windows identifier only | unimplemented | none | none | none |
-| DirectSound | Windows identifier only | unimplemented | none | none | none |
+| DirectSound | Windows / `mka-audio-directsound` (optional) | native streaming pending | none | none | none |
 
 All process callbacks expose borrowed Float32 planar views regardless of transport
 format. Inputs are immutable; output starts silent. Native conversion/layout work
