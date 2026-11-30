@@ -13,12 +13,15 @@ public:
     HRESULT mixResult=S_OK, periodResult=S_OK, supportResult=S_OK;
     WAVEFORMATEXTENSIBLE requested{};
     AUDCLNT_SHAREMODE requestedMode=AUDCLNT_SHAREMODE_EXCLUSIVE;
-    unsigned supportCalls=0, initializeCalls=0;
+    unsigned supportCalls=0, initializeCalls=0, exclusiveCalls=0;
+    HRESULT exclusiveResult=S_OK;unsigned exclusiveFormatsMask=0x3Fu;bool exclusiveClosestWasNull=true;
     HRESULT initializeResult=S_OK, bufferSizeResult=S_OK, eventResult=S_OK, renderServiceResult=S_OK;
     HRESULT captureServiceResult=S_OK;unsigned captureServiceCalls=0;
     Microsoft::WRL::ComPtr<FakeCapture> capture=makeFake<FakeCapture>();
     HANDLE audioEvent=nullptr;unsigned eventCalls=0, renderServiceCalls=0;
     Microsoft::WRL::ComPtr<FakeRender> render=makeFake<FakeRender>();
+    std::atomic<HRESULT> startResult{S_OK},stopResult{S_OK},resetResult{S_OK};
+    unsigned starts=0,stops=0,resets=0;
     UINT32 bufferFrames=480;
     std::atomic<UINT32> padding{0};std::atomic<HRESULT> paddingResult{S_OK};
     AUDCLNT_SHAREMODE initializedMode=AUDCLNT_SHAREMODE_EXCLUSIVE;
@@ -42,6 +45,14 @@ public:
     HRESULT STDMETHODCALLTYPE IsFormatSupported(AUDCLNT_SHAREMODE mode, const WAVEFORMATEX* f, WAVEFORMATEX** closest) override {
         ++supportCalls;requestedMode=mode;requested={};
         std::memcpy(&requested,f,sizeof(WAVEFORMATEX)+f->cbSize);
+        if(mode==AUDCLNT_SHAREMODE_EXCLUSIVE) {
+            ++exclusiveCalls;exclusiveClosestWasNull=exclusiveClosestWasNull && closest==nullptr;
+            if(closest)return E_INVALIDARG;
+            const auto kind=mka_wasapi_detail::sampleKind(*f);
+            if(!kind || !(exclusiveFormatsMask&(1u<<static_cast<unsigned>(*kind))))return AUDCLNT_E_UNSUPPORTED_FORMAT;
+            return exclusiveResult;
+        }
+        if(!closest)return E_POINTER;
         *closest=nullptr;
         if (supportResult==S_FALSE) { *closest=static_cast<WAVEFORMATEX*>(CoTaskMemAlloc(sizeof(mix)));if (!*closest) return E_OUTOFMEMORY;std::memcpy(*closest,&mix,sizeof(mix)); }
         return supportResult;
@@ -51,9 +62,9 @@ public:
         std::memcpy(*out,&mix,sizeof(mix));return mixResult;
     }
     HRESULT STDMETHODCALLTYPE GetDevicePeriod(REFERENCE_TIME* normal, REFERENCE_TIME* min) override { *normal=period;*min=minimum;return periodResult; }
-    HRESULT STDMETHODCALLTYPE Start() override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE Stop() override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE Reset() override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE Start() override { ++starts;return startResult.load(); }
+    HRESULT STDMETHODCALLTYPE Stop() override { ++stops;return stopResult.load(); }
+    HRESULT STDMETHODCALLTYPE Reset() override { ++resets;const auto result=resetResult.load();if(SUCCEEDED(result))padding=0;return result; }
     HRESULT STDMETHODCALLTYPE SetEventHandle(HANDLE event) override { ++eventCalls;audioEvent=event;return eventResult; }
     HRESULT STDMETHODCALLTYPE GetService(REFIID iid, void** out) override {
         *out=nullptr;
