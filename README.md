@@ -1125,3 +1125,345 @@ is `{nullptr, 0}`. Input is read-only and does not alias writable output. Output
 starts as silence on every callback; write only `[0, frames)`. Without a callback,
 output stays silent. Keep `user` alive until `stop()` returns, which quiesces the
 callback. Control methods cannot be called from the audio callback.
+
+## Strict stream configuration
+
+`open(config)` validates and reserves the native application stream before
+returning success, without invoking `ProcessFunction`. Its sample rate, format,
+direction and channel counts must match the request; no nearest-value fallback is
+allowed. A failure leaves the backend Closed and releases partial native resources.
+The configuration is immutable until `close()`; change it with
+`stop()` / `close()` / `open(newConfig)` / `start()`.
+
+Strictness concerns the application stream boundary. A sound server may convert
+between that stream and its hardware. `bufferSize` retains the backend-specific
+meaning above: period for ALSA, initial server quantum for JACK, transport latency
+request for PipeWire/PulseAudio. A latency request is not an exact hardware ring
+size, graph quantum, callback length or end-to-end latency guarantee. Native
+callback `frames` remains authoritative. JACK also rechecks the server rate and
+quantum before start, because the server can change while the client is Open.
+
+## Discovery snapshots and effective capabilities
+
+`getEndPoints() const noexcept` runs on a control thread. It may allocate and
+communicate with the audio server; `noexcept` does not make it real-time safe.
+It returns a snapshot by value and reserves no resource. A missing `input` or
+`output` means that direction was not exposed in this snapshot; it may be busy,
+unavailable or unsupported. An empty endpoint list can also mean discovery failed;
+the current interface has no separate discovery error channel.
+
+| Backend | What discovery actually reports |
+| --- | --- |
+| ALSA | Native channel bounds and independent probes of the framework’s candidate rates, formats and period sizes. Busy/unqueryable streams can be omitted. |
+| JACK | Current server rate/quantum and counts of audio ports grouped by client, with server output ports exposed as framework inputs. |
+| PipeWire | Registry node identities and generic candidates: 1–2 channels, Float32, the framework’s rate and buffer-size lists. These are not per-node EnumFormat probes. |
+| PulseAudio | Sink/source identities and reported server channel counts; Float32 plus the framework’s rate and buffer-size candidates. Server conversion may apply. |
+
+The lists are neither exhaustive hardware capabilities nor a promise that every
+combination works. `supportedSampleRates`, `supportedFormats` and
+`supportedBufferSizes` are framework candidates, not proof of device support.
+Never validate `open()` only against a cached discovery result: the native stream
+must still be checked and can explicitly reject an advertised candidate.
+
+## Result and error contract
+
+`Result` is exactly `std::expected<void, ErrorType>`. Success is `Result{}` and
+failure is `std::unexpected{ErrorType::...}`; there is no `None` enumerator.
+`open`, `start`, `stop`, `close`, `setProcessFunction` and `setEventHandler` return it.
+
+| ErrorType | Meaning |
+| --- | --- |
+| InvalidState | Operation forbidden in the current lifecycle state or from the event dispatcher. |
+| EndpointUnavailable | Endpoint/server absent, inaccessible or disconnected. |
+| FormatNotSupported | Unknown or unsupported requested stream format. |
+| ChannelsNotSupported | Inconsistent direction/counts or unsupported channel count. |
+| SampleRateNotSupported | Zero rate or requested stream rate not provided exactly. |
+| BufferSizeNotSupported | Zero size or unsupported backend transport parameter. |
+| ConfigurationFailed | Other native setup failure, unknown direction, or exception from a control hook. |
+
+Lifecycle guards run first. Common configuration validation runs before native
+resources are acquired. Do not rely on a backend-independent ordering of other
+errors when multiple fields are invalid. Hook errors are forwarded unchanged;
+hook exceptions become `ConfigurationFailed`, without advancing the lifecycle
+state. Native hooks must release any partially acquired resource on failure.
+
+Asynchronous xruns and stream loss use `Status::xruns` / `Status::failed` and
+`EventType::XRun` / `EventType::Failed`, not Result returns from a callback.
+After stream loss, the control thread calls `stop()` then `close()` before
+reopening. A realtime-priority refusal is a `RealtimeState::No` fallback, not an
+opening error. Discovery errors retain the existing empty-vector convention.
+
+## Duplex model by backend
+
+`Direction::Duplex` addresses **one endpoint ID** with positive, independently
+chosen input/output counts. Both directions share one configuration and one
+`AudioProcessContext` per cycle. Optional capabilities in both directions do not
+alone prove that a simultaneous opening is possible.
+
+| Backend | Endpoint ID and current duplex contract |
+| --- | --- |
+| ALSA | One PCM ID (normally `hw:X,Y`) opened for capture and playback. Both exact configurations and `snd_pcm_link` must succeed. A link failure returns `ConfigurationFailed` and closes both handles; no unsynchronized fallback. |
+| JACK | One client name whose output ports feed framework input and whose input ports receive framework output. Both port groups must have enough channels. One server cycle supplies one duplex callback. Empty ID creates unconnected client ports. |
+| PipeWire | One source or sink node name; a valid Duplex request returns `ConfigurationFailed` before native stream creation. Input and Output are supported separately. |
+| PulseAudio | One source or sink name; a valid Duplex request returns `ConfigurationFailed` before native stream creation. Empty ID selects the default device for the requested single direction. |
+| Windows/macOS | Current backend files are module stubs; no working duplex implementation is claimed. |
+
+ALSA does not combine unrelated capture/playback devices; JACK can expose both
+port groups under the same client ID. Two unidirectional backend instances do not
+constitute a synchronized duplex stream and provide no shared clock/latency
+guarantee. Coordinating unrelated endpoints or adding duplex server backends is
+outside this contract and does not add a DSP graph to Core Audio.
+
+Before native acquisition, channel counts must fit a native signed `int` and a
+`size_t` pointer table. Each direction's requested Float32 buffer byte length
+must fit both `uint32_t` (native transport lengths) and `size_t`; multiplication
+is checked by division before allocation. Native device limits still apply.
+
+Discovery and lifecycle hooks on one backend are serialized on the control
+mutex; audio callbacks and `status()` never acquire it. Call discovery from a
+control thread. Discovery from the event dispatcher returns an empty snapshot,
+just as failed discovery does; handlers should post requests to the control thread.
+
+Backend destruction runs on a control thread while external callers are quiescent.
+Derived destructors first call the protected `stopDispatcher()` to join event
+handlers while derived resources are alive, then stop/join native audio and
+release buffers. The base destructor cannot perform virtual native cleanup.
+Handler and process user data must outlive this shutdown; destruction from a
+handler or audio callback is unsupported.
+
+`status()` reads independent lock-free atomics. Its fields are safe to read
+concurrently but are not a transactional snapshot of one instant; counters reset
+at each start, so monotonicity applies only within a run.
+
+Dispatcher shutdown requests cancellation and wakes its stop-token-aware wait
+immediately. It joins an in-flight handler before returning and cancels pending
+delivery. Handlers must finish promptly: a blocking user handler cannot have a
+hard shutdown deadline without abandoning live user data. No thread is detached.
+
+ALSA requires an exact period of `bufferSize` frames. The native ring uses at least
+two whole periods; three are preferred, but the count follows the hardware
+constraints (for example, the AMD acp63 capture driver requires four). It reads
+back the rate, period, negotiated period count and ring size after applying
+hardware parameters. A rounded callback period, fractional ring or inconsistent
+readback returns `BufferSizeNotSupported`; failed native readbacks return
+`ConfigurationFailed`. The negotiated ring count does not change the callback size.
+
+An ALSA mmap chunk with no frames or an invalid ring range is treated as an xrun,
+not retried in a tight transfer loop. Recovery drops/prepares/prefills/restarts the
+stream. Device loss fails immediately; repeated recovery failures terminate the
+stream and leave diagnostics available for the control thread's stop/close cycle.
+
+PipeWire input chunks are checked for alignment, Float32 stride, mapped bounds
+and corruption before exposing borrowed sample pointers. Corrupted chunks count
+as xruns and do not reach the process callback. Rewritten output chunks clear
+stale native flags and describe only the initialized frames.
+
+PipeWire terminal states disable user processing before publishing failure. A new
+native stream starts with fresh native readiness/failure flags; previous stream
+loss cannot poison the next open. `stop()` still waits for any in-flight process
+callback before its user data can be replaced or released.
+
+PulseAudio reads the negotiated buffer attributes once the native stream is ready.
+The effective playback length or capture fragment must contain whole frames and
+fit the server's maximum. Server rounding remains allowed: `bufferSize` requests
+latency, while callback frames stay bounded by preallocated scratch capacity.
+
+PulseAudio control waits, including discovery context/list operations, have a
+five-second deadline per phase. Timed-out operations are cancelled under the
+native loop lock before their callback state is destroyed. Discovery returns its
+existing empty-snapshot result on timeout or query failure; no exception escapes
+its C callbacks. These waits remain outside the process callback.
+
+PulseAudio conversions expose only whole frames within both scratch capacity and
+the current write request. Capture fragments can span several bounded callbacks;
+holes and trailing partial frames count as xruns. A failed capture drop disables
+processing and reports failure instead of retrying the same fragment forever.
+
+For reproducible Linux tests without hardware, install the ALSA, JACK, PipeWire,
+WirePlumber and PulseAudio development/runtime tools, then run a test command in
+private virtual servers:
+
+```sh
+bash test/linux/run_virtual_tests.sh ctest --test-dir build --output-on-failure \
+  -R '^(pipewire|jack|pulseaudio|probe)\.|^alsa\.(contract\.|ALSARtContractTest\.|ALSABackendTest\.(OpenValidates|Unlinkable))'
+```
+
+The harness owns its temporary runtime directories, named JACK server, null
+sink/source and continuous silent capture source, and stops them on exit. Set
+`MKA_KEEP_TEST_LOGS=1` to retain fixture logs. The legacy ALSA tests tied to
+`hw:1,0` still require that physical device and are outside this virtual suite.
+Allocation-probe self-tests check ordinary, array, nothrow and aligned C++ `new`,
+and glibc malloc/calloc/realloc/free on a marked audio thread. Run their native
+checks separately from sanitizer builds, which use their own allocator runtime.
+PulseAudio remains a non-RT server backend; these checks do not promise that
+libpulse itself avoids internal allocation or locking.
+
+The virtual PipeWire clients use the fixture's non-RT client configuration and do
+not load RTKit. In this runtime, a minimal SDK-only context create/destroy cycle
+retains allocations from that optional module; the non-RT fixture removes that
+dependency without disabling LeakSanitizer. Production client configuration and
+backend scheduling behavior are unchanged. Hardware and RTKit priority grants
+require separate platform testing.
+
+CTest labels select test requirements: `unit` needs no running audio server or
+physical device; `integration` exercises native SDKs; `server`/`virtual` can run
+with `test/linux/run_virtual_tests.sh`; `hardware` requires the physical ALSA
+fixture `hw:1,0`. Missing fixtures are explicit GoogleTest skips. `manual` marks
+disabled interactive scenarios; `rt` identifies callback/allocation checks and
+`nonrt` the pure control tests. For example, use `ctest -L unit` or run native
+checks with `ctest -L integration -LE hardware` inside the virtual harness.
+
+For the same SDK-independent C++26 configuration used by CI, install Clang 19
+with libstdc++ 14, CMake 4+ and Ninja, then run:
+
+```sh
+CXX=clang++-19 cmake --preset core
+cmake --build --preset core --parallel 2
+ctest --preset core
+```
+
+The preset disables all native backends. A library-only build with
+`MKA_BUILD_TESTS=OFF` does not fetch or configure GoogleTest. CI uploads CTest's
+JUnit results and logs even when the test step fails.
+
+CI's Linux option matrix enumerates all 16 combinations of
+`MKA_BUILD_ALSA`, `MKA_BUILD_JACK`, `MKA_BUILD_PIPEWIRE` and
+`MKA_BUILD_PULSEAUDIO`; `python3 ci/linux_matrix.py` prints the same matrix for
+local tooling. Each job compiles its enabled targets and runs unit tests. Jobs
+with native backends also execute integration tests on the private virtual
+servers, with physical hardware cases excluded. The harness owns its D-Bus
+session as well as the audio servers, so it supports WirePlumber versions that
+require a session bus without borrowing the host session.
+
+Use the `asan` configure/build/test presets for combined ASan/UBSan checks of
+the core. `MKA_SANITIZER=address-undefined` applies to compilation and linking;
+UBSan errors fail the run. Leak detection stays enabled. Allocation-interposition
+and native RT probe sources are omitted in sanitizer builds; their ordinary
+build remains the place to verify allocation counts. An unknown sanitizer mode
+is a configuration error.
+
+ThreadSanitizer is a separate mode: configure/build/test with `--preset tsan`
+(or set `MKA_SANITIZER=thread`). It runs the SDK-independent `nonrt` control
+suite, including concurrent state changes and event dispatch; `rt` tests and
+allocator interposition are excluded. Native audio SDKs are not instrumented by
+this job, so its result does not establish race freedom inside those libraries.
+Sanitizer modes are mutually exclusive; findings fail the CTest/CI step.
+
+`ctest -L stress` exercises 1,000 complete core open/start/stop/close cycles on
+the same backend instance, with real worker and event-dispatch threads. Every
+cycle verifies callback progress, invalid transitions, joined workers and zero
+live resources, then frees both user contexts before reopening. The stress cases
+also run in the core ASan/UBSan and TSan presets; they are a core lifecycle test,
+not a substitute for native-device endurance testing.
+
+The core already converts hook exceptions to `ConfigurationFailed` and preserves
+the preceding lifecycle state. Rollback tests exercise `std::bad_alloc`, standard
+and non-standard exceptions at every lifecycle hook and discovery, including
+pending allocations and threads. A hook owns cleanup of resources acquired
+before throwing; the base cannot release SDK-specific partial state. Successful
+retry, user-context preservation and quiescence are checked under both sanitizers.
+
+Conversion edge cases are tested for every layout with unaligned, strided buffers
+and byte canaries. Integer writes sanitize NaN to zero and saturate infinities;
+float writes keep headroom, infinities and signed zero while sanitizing NaN.
+Float reads preserve NaN; Float64 values outside the finite Float32 range become
+signed infinity. Zero-frame calls may use null pointers, and a one-frame call
+never uses its stride to form an unused next pointer. Callers must provide valid
+storage for every sample actually accessed.
+
+To produce the same source coverage report as CI, use Clang with matching
+`llvm-cov`/`llvm-profdata` tools and run:
+
+```sh
+cmake --preset coverage
+cmake --build --preset coverage --parallel 2
+```
+
+The `coverage` target executes the real core CTest suite and generates
+`build/coverage/coverage/html/index.html`, `lcov.info`, `report.txt`, a JSON
+summary, merged profile and JUnit results. CI uploads these as `core-coverage`,
+including diagnostics on failure. Only `src/core/*.cppm` is measured; tests,
+GoogleTest, native SDKs and backends are excluded from the report. Modules with
+no executable regions are listed separately, without a fabricated percentage.
+Each run uses fresh raw profiles; failed tests fail the target even when a report
+can still be generated. Coverage and sanitizers use separate builds.
+
+On Windows, use Visual Studio 2022 17.14+ with the C++ toolset and Windows SDK,
+CMake 4+ and Ninja. In an x64 Developer Command Prompt:
+
+```bat
+cmake --preset windows-core
+cmake --build --preset windows-core --parallel 2
+ctest --preset windows-core
+```
+
+This SDK-independent configuration uses MSVC `/std:c++latest`, the existing
+C++ module file set and the same dynamic CRT for the library and GoogleTest.
+The Windows CI job runs the same positive and negative core contract tests;
+Linux-only allocator interposition is not part of this Windows preset.
+
+`MKA_BUILD_WASAPI` selects the Windows-only `mka-audio-wasapi` target, linked to
+`ole32` and `uuid`. Use the `windows-wasapi` configure/build/test presets for this
+target. Import `mka.audio.backend.wasapi` for `mka::audio::core::Wasapi`; the
+original empty module name `wasapi` remains available as a compatibility import.
+Requesting WASAPI on a non-Windows target fails explicitly during configuration.
+CMake currently recognizes MSVC's `/std:c++latest` under `cxx_std_23`, not
+`cxx_std_26`; the Windows build uses that CMake feature while compiling in
+`/std:c++latest` draft mode. Other compilers continue to require `cxx_std_26`.
+This does not claim that MSVC implements every future C++26 language feature.
+
+WASAPI owns a persistent COM MTA on a dedicated non-RT control thread. Discovery,
+configuration and native interface release run there, regardless of the caller's
+apartment. Both S_OK and S_FALSE are balanced by CoUninitialize on that same
+thread; failed initialization never uninitializes COM. This control queue is
+separate from the audio worker and is never used by a process callback.
+
+WASAPI discovery reports active capture/render IDs and their native mix-format
+channels, sample rate and representation. Default device periods become bounded,
+rounded-up frame-count latency hints. Failed or malformed mix-format queries are
+not replaced with invented capabilities. This is a conservative snapshot; open
+revalidates the exact requested configuration. A shared mix layout is not a
+promise that every channel/rate/format combination is supported.
+
+WASAPI opens the requested active render or capture endpoint, or the OS console
+default when its ID is empty. Native acquisition is transactional and runs on the
+COM owner; failed lookups or activation leave the backend closed and reusable.
+Capture and render use separate instances; a duplex request is rejected. Control
+commands use a synchronous stack-resident slot, so native teardown does not need
+to allocate another work item.
+
+WASAPI shared-mode format negotiation accepts only `IsFormatSupported == S_OK`.
+A closest match (`S_FALSE`) is freed and rejected; rate, channels and portable
+format are never silently substituted. WAVEFORMATEXTENSIBLE sizes, byte-rate
+arithmetic and speaker masks are checked. Int24 retains a most-significant-bit-aligned 24-in-32
+container when the native mix uses it; otherwise the request uses packed 24-bit.
+
+Shared WASAPI initialization uses the exact validated format, event-callback flag,
+zero periodicity and the requested frame count converted to a rounded-up
+REFERENCE_TIME duration. Native buffer capacity is read back and bounded before
+use. `bufferSize` requests latency; it is not a fixed DSP callback size. Failed
+initialization or malformed capacity releases the pending client and allows retry.
+
+A shared render stream registers its own auto-reset audio event and acquires
+IAudioRenderClient before open succeeds. Event creation, registration and service
+failures release the pending handles/interfaces. Open does not acquire audio
+buffers or call the process function; the native client is released before its
+event handle is closed.
+
+Capture acquires IAudioCaptureClient and consumes only bounded native packets.
+Each successful GetBuffer has exactly one ReleaseBuffer, including rejected
+packets; empty/failed acquisitions are not released. SILENT packets may have a
+null data pointer. Non-silent null data, oversized frames and unknown flags never
+reach processing. Borrowed native bytes remain valid only until ReleaseBuffer.
+
+The WASAPI process bridge uses preallocated planar Float32 storage and borrowed
+pointer tables for the active direction; the inactive side is null with count
+zero. Output is silent before each callback, native padding bounds render frames,
+and capture frames are bounded by native capacity. Conversion reuses the core
+converters. WAVEFORMATEXTENSIBLE PCM24 in a 32-bit container is high-aligned (unlike
+ALSA's low-aligned S24In32); its adapter shifts the valid bits explicitly and
+ignores input padding. No conversion buffer is allocated on the audio path.
+
+For direct ALSA sine/record-and-replay tests, use the separate audio test executable
+and explicit input/output PCMs. See [manual ALSA diagnosis](docs/manual-alsa.md)
+for commands, signal levels, bounded waits and hardware mixer/ownership checks.

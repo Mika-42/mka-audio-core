@@ -9,7 +9,7 @@
 //      sont traités comme des xruns.
 //  B3  duplex : capture et lecture sont liées (snd_pcm_link) et démarrées ensemble ;
 //      on attend d'avoir UNE période complète des deux côtés avant d'appeler le
-//      callback (plus aucune frame perdue) ; nombre de périodes fixé ; sw_params
+//      callback (plus aucune frame perdue) ; périodes entières négociées ; sw_params
 //      (avail_min = période, démarrage manuel) ; préremplissage de la lecture.
 //  B4  conversions de format dans mka.audio.convert (Int24 correct, saturation,
 //      arrondi, plus de reinterpret_cast).
@@ -52,6 +52,7 @@ export namespace mka::audio::core {
     class ALSA final : public Backend {
     public:
         ~ALSA() override {
+                stopDispatcher();
             if (audioThread_.joinable()) {
                 audioThread_.request_stop();
                 audioThread_.join();
@@ -97,8 +98,13 @@ export namespace mka::audio::core {
                 }
 
                 // B3 : un seul groupe => start/stop/prepare atomiques, même horloge.
-                linked_ = needCapture && needPlayback
-                          && snd_pcm_link(capture_.pcm, playback_.pcm) == 0;
+                if (needCapture && needPlayback) {
+                    if (snd_pcm_link(capture_.pcm, playback_.pcm) < 0) {
+                        closeHandles();
+                        return std::unexpected{ErrorType::ConfigurationFailed};
+                    }
+                    linked_ = true;
+                }
 
                 config_ = endpointCfg;
                 allocateScratchBuffers(endpointCfg, needCapture, needPlayback);
@@ -175,9 +181,9 @@ export namespace mka::audio::core {
         // Types et constantes
         // ---------------------------------------------------------------------
 
-        // Nombre de périodes du buffer ALSA (>= 2 requis ; 3 laisse de la marge
-        // au thread audio pour un jitter d'ordonnancement).
-        static constexpr unsigned kPeriods = 3;
+        // Préférence interne, pas une contrainte de l'API : acp63 impose 4
+        // périodes, d'autres périphériques n'en acceptent que 2.
+        static constexpr unsigned kPreferredPeriods = 3;
         // Timeout de snd_pcm_wait : borne aussi la latence de réaction à stop().
         static constexpr int kWaitTimeoutMs = 50;
         // Échecs de récupération consécutifs avant d'abandonner le flux.
@@ -438,22 +444,51 @@ export namespace mka::audio::core {
                 return fail(ErrorType::BufferSizeNotSupported);
             }
 
-            unsigned int periods = kPeriods;
-            int dir = 0;
-            if (snd_pcm_hw_params_set_periods_near(pcm, hw, &periods, &dir) < 0) {
-                return fail(ErrorType::ConfigurationFailed);
+            // La taille du callback reste exacte. Seul le nombre de périodes
+            // de l'anneau natif s'adapte aux contraintes du périphérique.
+            unsigned minPeriods = 2;
+            unsigned periods = kPreferredPeriods;
+            int periodsDir = 0;
+            if (snd_pcm_hw_params_set_periods_integer(pcm, hw) < 0
+                || snd_pcm_hw_params_set_periods_min(pcm, hw, &minPeriods, &periodsDir) < 0) {
+                return fail(ErrorType::BufferSizeNotSupported);
+            }
+            periodsDir = 0;
+            if (snd_pcm_hw_params_set_periods_near(pcm, hw, &periods, &periodsDir) < 0
+                || periods < 2 || periodsDir != 0) {
+                return fail(ErrorType::BufferSizeNotSupported);
             }
 
             if (snd_pcm_hw_params(pcm, hw) < 0) return fail(ErrorType::ConfigurationFailed);
 
+            snd_pcm_format_t actualFormat = SND_PCM_FORMAT_UNKNOWN;
+            unsigned actualChannels = 0;
+            unsigned actualRate = 0;
+            int rateDirection = 0;
+            if (snd_pcm_hw_params_get_format(hw, &actualFormat) < 0
+                || snd_pcm_hw_params_get_channels(hw, &actualChannels) < 0
+                || snd_pcm_hw_params_get_rate(hw, &actualRate, &rateDirection) < 0)
+                return fail(ErrorType::ConfigurationFailed);
+            if (actualFormat != chosen->alsa) return fail(ErrorType::FormatNotSupported);
+            if (actualChannels != channels) return fail(ErrorType::ChannelsNotSupported);
+            if (actualRate != cfg.sampleRate || rateDirection != 0)
+                return fail(ErrorType::SampleRateNotSupported);
+
             snd_pcm_uframes_t period = 0;
             snd_pcm_uframes_t buffer = 0;
+            unsigned actualPeriods = 0;
+            int dir = 0;
+            int periodsDirection = 0;
             if (snd_pcm_hw_params_get_period_size(hw, &period, &dir) < 0
                 || snd_pcm_hw_params_get_buffer_size(hw, &buffer) < 0
-                || period != cfg.bufferSize
-                || buffer < 2 * period) {
+                || snd_pcm_hw_params_get_periods(hw, &actualPeriods, &periodsDirection) < 0)
                 return fail(ErrorType::ConfigurationFailed);
-            }
+            // La période demandée ne doit jamais être arrondie. Vérifier aussi
+            // que l'anneau contient exactement le nombre entier négocié.
+            if (period == 0 || period != cfg.bufferSize || dir != 0
+                || actualPeriods != periods || periodsDirection != 0
+                || buffer / period != periods || buffer % period != 0)
+                return fail(ErrorType::BufferSizeNotSupported);
 
             // sw_params : réveil à chaque période, démarrage uniquement manuel
             // (après préremplissage), stop_threshold par défaut (= buffer) pour que
@@ -523,6 +558,14 @@ export namespace mka::audio::core {
                 if (const int err = snd_pcm_mmap_begin(s.pcm, &areas, &offset, &chunk); err < 0) {
                     return err;
                 }
+                // An empty/malformed mmap must not spin forever or access an
+                // invalid ring range. Recovery will drop and prepare the stream.
+                if (!areas || chunk == 0 || chunk > frames - done
+                    || offset > s.bufferFrames || chunk > s.bufferFrames - offset)
+                    return -EPIPE;
+                for (std::uint32_t ch = 0; ch < s.channels; ++ch)
+                    if (!areas[ch].addr || areas[ch].step == 0 || areas[ch].step % 8 != 0)
+                        return -EPIPE;
 
                 for (std::uint32_t ch = 0; ch < s.channels; ++ch) {
                     convert::readChannel(s.layout, areaPtr(areas[ch], offset), areas[ch].step / 8,
@@ -549,6 +592,14 @@ export namespace mka::audio::core {
                 if (const int err = snd_pcm_mmap_begin(s.pcm, &areas, &offset, &chunk); err < 0) {
                     return err;
                 }
+                // An empty/malformed mmap must not spin forever or access an
+                // invalid ring range. Recovery will drop and prepare the stream.
+                if (!areas || chunk == 0 || chunk > frames - done
+                    || offset > s.bufferFrames || chunk > s.bufferFrames - offset)
+                    return -EPIPE;
+                for (std::uint32_t ch = 0; ch < s.channels; ++ch)
+                    if (!areas[ch].addr || areas[ch].step == 0 || areas[ch].step % 8 != 0)
+                        return -EPIPE;
 
                 for (std::uint32_t ch = 0; ch < s.channels; ++ch) {
                     convert::writeChannel(s.layout, areaPtr(areas[ch], offset), areas[ch].step / 8,
@@ -578,6 +629,14 @@ export namespace mka::audio::core {
                 if (const int err = snd_pcm_mmap_begin(s.pcm, &areas, &offset, &chunk); err < 0) {
                     return err;
                 }
+                // An empty/malformed mmap must not spin forever or access an
+                // invalid ring range. Recovery will drop and prepare the stream.
+                if (!areas || chunk == 0 || chunk > frames - done
+                    || offset > s.bufferFrames || chunk > s.bufferFrames - offset)
+                    return -EPIPE;
+                for (std::uint32_t ch = 0; ch < s.channels; ++ch)
+                    if (!areas[ch].addr || areas[ch].step == 0 || areas[ch].step % 8 != 0)
+                        return -EPIPE;
 
                 snd_pcm_areas_silence(areas, offset, s.channels, chunk, s.format);
 

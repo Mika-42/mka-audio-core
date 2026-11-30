@@ -48,6 +48,7 @@ namespace mka::audio::core {
             JACK() noexcept = default;
 
             ~JACK() override {
+                stopDispatcher();
                 teardown();
             }
 
@@ -81,6 +82,8 @@ namespace mka::audio::core {
             }
 
             jack_client_t *client_ = nullptr;
+            SampleRate requestedRate_ = 0;
+            BufferSize requestedBuffer_ = 0;
 
             // Nos ports.
             std::vector<jack_port_t *> inPorts_;
@@ -208,6 +211,8 @@ namespace mka::audio::core {
                 return fail(ErrorType::ConfigurationFailed);
 
             jack_on_shutdown(client_, &JACK::onShutdown, this);
+            requestedRate_ = endpointCfg.sampleRate;
+            requestedBuffer_ = endpointCfg.bufferSize;
 
             return {};
         } catch (...) {
@@ -217,9 +222,25 @@ namespace mka::audio::core {
     }
 
     Result JACK::start_() {
+        // The server may have changed while this client was Open but inactive.
+        if (jack_get_sample_rate(client_) != requestedRate_)
+            return std::unexpected{ErrorType::SampleRateNotSupported};
+        if (jack_get_buffer_size(client_) != requestedBuffer_)
+            return std::unexpected{ErrorType::BufferSizeNotSupported};
         // jack_activate crée/démarre le thread audio du client.
         if (jack_activate(client_) != 0)
             return std::unexpected{ ErrorType::ConfigurationFailed };
+
+        // Activation can race a server reconfiguration. Recheck after joining
+        // the graph, and quiesce the client before returning a start failure.
+        if (jack_get_sample_rate(client_) != requestedRate_) {
+            jack_deactivate(client_);
+            return std::unexpected{ErrorType::SampleRateNotSupported};
+        }
+        if (jack_get_buffer_size(client_) != requestedBuffer_) {
+            jack_deactivate(client_);
+            return std::unexpected{ErrorType::BufferSizeNotSupported};
+        }
 
         notifyRealtime(jack_is_realtime(client_) != 0);
 

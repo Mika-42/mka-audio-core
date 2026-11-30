@@ -4,6 +4,8 @@ module;
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <chrono>
+#include <thread>
 #include <expected>
 #include <string>
 #include <vector>
@@ -31,6 +33,7 @@ namespace mka::audio::core {
             PulseAudio() noexcept = default;
 
             ~PulseAudio() override {
+                stopDispatcher();
                 teardown();
             }
 
@@ -48,6 +51,8 @@ namespace mka::audio::core {
             static void onStreamRead(pa_stream *s, std::size_t nbytesAvail, void *userdata);
             static void onStreamXRun(pa_stream *s, void *userdata);
             void disconnectLocked() noexcept;
+            [[nodiscard]] Result connectStream();
+            [[nodiscard]] Result setCorked(bool corked);
 
             void teardown() noexcept;
 
@@ -108,10 +113,15 @@ namespace mka::audio::core {
 
             void *data = nullptr;
             std::size_t nbytes = suggested;
-            if (pa_stream_begin_write(s, &data, &nbytes) < 0 || !data) return;
+            const int begun = pa_stream_begin_write(s, &data, &nbytes);
+            if (begun < 0 || !data || reinterpret_cast<std::uintptr_t>(data) % alignof(float) != 0) {
+                if (begun >= 0) pa_stream_cancel_write(s);
+                if (self->active_.load(std::memory_order_acquire)) self->notifyXRun();
+                return;
+            }
 
             // Clamp défensif : scratch_ contient exactement bufferSize_ échantillons par canal.
-            const std::size_t frames = std::min<std::size_t>(nbytes / bytesPerFrame, self->bufferSize_);
+            const std::size_t frames = std::min<std::size_t>({nbytes / bytesPerFrame, self->bufferSize_, remaining / bytesPerFrame});
             if (frames == 0) {
                 // Évite une boucle infinie sous le verrou du mainloop.
                 pa_stream_cancel_write(s);
@@ -119,7 +129,7 @@ namespace mka::audio::core {
             }
             for (auto &ch : self->scratch_) std::fill_n(ch.data(), frames, 0.0f);
 
-            if (self->callback) {
+            if (self->active_.load(std::memory_order_acquire) && self->callback) {
                 const AudioProcessContext ctx{
                     .input = { nullptr, 0 },
                     .output = { self->outPtrs_.data(), self->channels_ },
@@ -150,18 +160,33 @@ namespace mka::audio::core {
         const auto bytesPerFrame = static_cast<std::size_t>(self->channels_) * sizeof(float);
         if (bytesPerFrame == 0) return;
 
+        const auto drop = [&]() noexcept {
+            if (pa_stream_drop(s) >= 0) return true;
+            self->active_.store(false, std::memory_order_release);
+            self->notifyFailed();
+            return false;
+        };
         for (;;) {
             const void *data = nullptr;
             std::size_t nbytes = 0;
-            if (pa_stream_peek(s, &data, &nbytes) < 0) return;
+            if (pa_stream_peek(s, &data, &nbytes) < 0) {
+                if (self->active_.load(std::memory_order_acquire)) self->notifyXRun();
+                return;
+            }
             if (nbytes == 0) return;
 
             if (!data) {
                 // Trou dans le flux : données perdues côté serveur.
                 if (self->active_.load(std::memory_order_acquire)) self->notifyXRun();
-                pa_stream_drop(s);
+                if (!drop()) return;
                 continue;
             }
+            if (reinterpret_cast<std::uintptr_t>(data) % alignof(float) != 0) {
+                if (self->active_.load(std::memory_order_acquire)) self->notifyXRun();
+                if (!drop()) return;
+                continue;
+            }
+            if (nbytes % bytesPerFrame != 0 && self->active_.load(std::memory_order_acquire)) self->notifyXRun();
 
             const auto *in = static_cast<const float *>(data);
             std::size_t framesLeft = nbytes / bytesPerFrame;
@@ -176,7 +201,7 @@ namespace mka::audio::core {
                     }
                 }
 
-                if (self->callback) {
+                if (self->active_.load(std::memory_order_acquire) && self->callback) {
                     const AudioProcessContext ctx{
                         .input = { self->inPtrs_.data(), self->channels_ },
                         .output = { nullptr, 0 },
@@ -189,7 +214,7 @@ namespace mka::audio::core {
                 framesLeft -= frames;
             }
 
-            pa_stream_drop(s);
+            if (!drop()) return;
         }
     }
 
@@ -251,7 +276,9 @@ namespace mka::audio::core {
         loop_ = pa_threaded_mainloop_new();
         if (!loop_) return std::unexpected{ ErrorType::ConfigurationFailed };
 
-        return {};
+        const auto result = connectStream();
+        if (!result) teardown();
+        return result;
     }
 
     void PulseAudio::disconnectLocked() noexcept {
@@ -271,7 +298,23 @@ namespace mka::audio::core {
         }
     }
 
-    Result PulseAudio::start_() {
+    namespace {
+        // Called with the mainloop lock held. Polling is confined to control code;
+        // callbacks continue on the native loop while the lock is released.
+        template<class Predicate>
+        bool waitPulse(pa_threaded_mainloop* loop, Predicate ready) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (!ready()) {
+                if (std::chrono::steady_clock::now() >= deadline) return false;
+                pa_threaded_mainloop_unlock(loop);
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                pa_threaded_mainloop_lock(loop);
+            }
+            return true;
+        }
+    }
+
+    Result PulseAudio::connectStream() {
         if (!loop_) return std::unexpected{ ErrorType::ConfigurationFailed };
 
         pa_threaded_mainloop_lock(loop_);
@@ -297,14 +340,12 @@ namespace mka::audio::core {
         pa_context_set_state_callback(context_, &PulseAudio::onContextState, this);
 
         if (pa_context_connect(context_, nullptr, PA_CONTEXT_NOFLAGS, nullptr) < 0)
-            return fail(ErrorType::ConfigurationFailed);
+            return fail(ErrorType::EndpointUnavailable);
 
-        for (;;) {
-            const auto state = pa_context_get_state(context_);
-            if (state == PA_CONTEXT_READY) break;
-            if (!PA_CONTEXT_IS_GOOD(state)) return fail(ErrorType::ConfigurationFailed);
-            pa_threaded_mainloop_wait(loop_);
-        }
+        if (!waitPulse(loop_, [&] { return pa_context_get_state(context_) == PA_CONTEXT_READY
+                                        || !PA_CONTEXT_IS_GOOD(pa_context_get_state(context_)); })
+            || pa_context_get_state(context_) != PA_CONTEXT_READY)
+            return fail(ErrorType::EndpointUnavailable);
 
         stream_ = pa_stream_new(context_, "mka-audio-stream", &spec_, nullptr);
         if (!stream_) return fail(ErrorType::ConfigurationFailed);
@@ -325,41 +366,88 @@ namespace mka::audio::core {
         if (direction_ == Direction::Input) {
             attr.fragsize = bufferSize_ * bytesPerFrame;
             pa_stream_set_read_callback(stream_, &PulseAudio::onStreamRead, this);
-            if (pa_stream_connect_record(stream_, target, &attr, PA_STREAM_ADJUST_LATENCY) < 0)
+            if (pa_stream_connect_record(stream_, target, &attr, static_cast<pa_stream_flags_t>(PA_STREAM_ADJUST_LATENCY | PA_STREAM_START_CORKED)) < 0)
                 return fail(ErrorType::EndpointUnavailable);
         } else {
             attr.tlength = bufferSize_ * bytesPerFrame;
             pa_stream_set_write_callback(stream_, &PulseAudio::onStreamWrite, this);
-            if (pa_stream_connect_playback(stream_, target, &attr, PA_STREAM_ADJUST_LATENCY, nullptr, nullptr) < 0)
+            if (pa_stream_connect_playback(stream_, target, &attr, static_cast<pa_stream_flags_t>(PA_STREAM_ADJUST_LATENCY | PA_STREAM_START_CORKED), nullptr, nullptr) < 0)
                 return fail(ErrorType::EndpointUnavailable);
         }
 
-        for (;;) {
-            const auto state = pa_stream_get_state(stream_);
-            if (state == PA_STREAM_READY) break;
-            if (!PA_STREAM_IS_GOOD(state)) return fail(ErrorType::EndpointUnavailable);
-            pa_threaded_mainloop_wait(loop_);
-        }
-
-        // Un échec survenu entre READY et active_=true serait perdu (notifyFailed
-        // est conditionné par active_) : on revérifie l'état avant de publier.
-        if (!PA_STREAM_IS_GOOD(pa_stream_get_state(stream_))
-            || !PA_CONTEXT_IS_GOOD(pa_context_get_state(context_)))
+        if (!waitPulse(loop_, [&] { return pa_stream_get_state(stream_) == PA_STREAM_READY
+                                        || !PA_STREAM_IS_GOOD(pa_stream_get_state(stream_)); })
+            || pa_stream_get_state(stream_) != PA_STREAM_READY)
             return fail(ErrorType::EndpointUnavailable);
 
-        active_.store(true, std::memory_order_release);
+        const auto* actual = pa_stream_get_sample_spec(stream_);
+        if (!actual) return fail(ErrorType::ConfigurationFailed);
+        if (actual->format != spec_.format) return fail(ErrorType::FormatNotSupported);
+        if (actual->rate != spec_.rate) return fail(ErrorType::SampleRateNotSupported);
+        if (actual->channels != spec_.channels) return fail(ErrorType::ChannelsNotSupported);
+        if (!PA_CONTEXT_IS_GOOD(pa_context_get_state(context_)))
+            return fail(ErrorType::EndpointUnavailable);
+
+        // Latency is a request, not an exact quantum. Validate the server's
+        // effective transport lengths without requiring it to echo our request.
+        const auto* negotiated = pa_stream_get_buffer_attr(stream_);
+        if (!negotiated) return fail(ErrorType::ConfigurationFailed);
+        const auto length = direction_ == Direction::Input ? negotiated->fragsize : negotiated->tlength;
+        if (length == 0 || length == UINT32_MAX || length % bytesPerFrame != 0
+            || (negotiated->maxlength != UINT32_MAX && length > negotiated->maxlength))
+            return fail(ErrorType::BufferSizeNotSupported);
+        if (direction_ == Direction::Output
+            && (negotiated->prebuf > length || negotiated->minreq > length
+                || negotiated->prebuf % bytesPerFrame != 0 || negotiated->minreq % bytesPerFrame != 0))
+            return fail(ErrorType::BufferSizeNotSupported);
+
+        // Keep the verified native stream corked: open() never invokes user code.
         pa_threaded_mainloop_unlock(loop_);
         return {};
     }
 
-    Result PulseAudio::stop_() {
-        if (!loop_ || !threadStarted_) return std::unexpected{ ErrorType::ConfigurationFailed };
-
+    Result PulseAudio::setCorked(const bool corked) {
+        if (!loop_ || !threadStarted_) return std::unexpected{ErrorType::InvalidState};
         pa_threaded_mainloop_lock(loop_);
-        disconnectLocked();
+        if (!stream_ || pa_stream_get_state(stream_) != PA_STREAM_READY
+            || !context_ || pa_context_get_state(context_) != PA_CONTEXT_READY) {
+            active_.store(false, std::memory_order_release);
+            pa_threaded_mainloop_unlock(loop_);
+            return std::unexpected{ErrorType::EndpointUnavailable};
+        }
+        struct Completion { bool done = false; bool success = false; } completion;
+        active_.store(!corked, std::memory_order_release);
+        pa_operation* op = pa_stream_cork(stream_, corked, [](pa_stream*, int success, void* user) {
+            auto& state = *static_cast<Completion*>(user);
+            state.success = success != 0;
+            state.done = true;
+        }, &completion);
+        const bool success = op && waitPulse(loop_, [&] {
+            return completion.done || !PA_STREAM_IS_GOOD(pa_stream_get_state(stream_));
+        }) && completion.done && completion.success;
+        if (op) {
+            if (!completion.done) pa_operation_cancel(op);
+            pa_operation_unref(op);
+        }
+        if (!success) active_.store(false, std::memory_order_release);
         pa_threaded_mainloop_unlock(loop_);
+        return success ? Result{} : std::unexpected{ErrorType::ConfigurationFailed};
+    }
 
-        return {};
+    Result PulseAudio::start_() {
+        return setCorked(false);
+    }
+
+    Result PulseAudio::stop_() {
+        if (status().failed) {
+            pa_threaded_mainloop_lock(loop_);
+            disconnectLocked();
+            pa_threaded_mainloop_unlock(loop_);
+            return {};
+        }
+        // Taking the native lock quiesces any in-flight callback; active_=false
+        // prevents callbacks during the server's asynchronous cork acknowledgement.
+        return setCorked(true);
     }
 
     Result PulseAudio::close_() {
@@ -394,6 +482,7 @@ namespace mka::audio::core {
             pa_threaded_mainloop *loop = nullptr;
             std::vector<SinkSourceInfo> sinks;
             std::vector<SinkSourceInfo> sources;
+            bool failed = false;
         };
 
         void onScanContextState(pa_context * /*c*/, void *userdata) {
@@ -403,30 +492,34 @@ namespace mka::audio::core {
 
         void onSinkInfo(pa_context * /*c*/, const pa_sink_info *info, const int eol, void *userdata) {
             auto *state = static_cast<ScanState *>(userdata);
-            if (!eol && info && info->name) {
-                state->sinks.push_back({ info->name, info->sample_spec.channels });
-            }
+            if (eol < 0) state->failed = true;
+            try {
+                if (!eol && info && info->name)
+                    state->sinks.push_back({ info->name, info->sample_spec.channels });
+            } catch (...) { state->failed = true; }
             pa_threaded_mainloop_signal(state->loop, 0);
         }
 
         void onSourceInfo(pa_context * /*c*/, const pa_source_info *info, const int eol, void *userdata) {
             auto *state = static_cast<ScanState *>(userdata);
-            if (!eol && info && info->name) {
-                // Ignore les sources "monitor" (capture de la sortie d'un sink) :
-                // ce ne sont pas des périphériques d'entrée physiques.
-                if (info->monitor_of_sink == PA_INVALID_INDEX) {
+            if (eol < 0) state->failed = true;
+            try {
+                // Ignore monitor sources: they capture a sink, not an input device.
+                if (!eol && info && info->name && info->monitor_of_sink == PA_INVALID_INDEX)
                     state->sources.push_back({ info->name, info->sample_spec.channels });
-                }
-            }
+            } catch (...) { state->failed = true; }
             pa_threaded_mainloop_signal(state->loop, 0);
         }
 
-        void waitOperation(pa_threaded_mainloop *loop, pa_operation *op) {
-            if (!op) return;
-            while (pa_operation_get_state(op) == PA_OPERATION_RUNNING) {
-                pa_threaded_mainloop_wait(loop);
-            }
+        bool waitOperation(pa_threaded_mainloop *loop, pa_operation *op, ScanState& state) {
+            if (!op) return false;
+            const bool completed = waitPulse(loop, [&] {
+                return state.failed || pa_operation_get_state(op) != PA_OPERATION_RUNNING;
+            });
+            const bool success = completed && !state.failed && pa_operation_get_state(op) == PA_OPERATION_DONE;
+            if (!success) pa_operation_cancel(op);
             pa_operation_unref(op);
+            return success;
         }
     }
 
@@ -462,17 +555,14 @@ namespace mka::audio::core {
                 return {};
             }
 
-            bool ready = false;
-            for (;;) {
+            bool ready = waitPulse(scanLoop, [&] {
                 const auto st = pa_context_get_state(context);
-                if (st == PA_CONTEXT_READY) { ready = true; break; }
-                if (!PA_CONTEXT_IS_GOOD(st)) break;
-                pa_threaded_mainloop_wait(scanLoop);
-            }
+                return st == PA_CONTEXT_READY || !PA_CONTEXT_IS_GOOD(st);
+            }) && pa_context_get_state(context) == PA_CONTEXT_READY;
 
             if (ready) {
-                waitOperation(scanLoop, pa_context_get_sink_info_list(context, &onSinkInfo, &state));
-                waitOperation(scanLoop, pa_context_get_source_info_list(context, &onSourceInfo, &state));
+                ready = waitOperation(scanLoop, pa_context_get_sink_info_list(context, &onSinkInfo, &state), state)
+                    && waitOperation(scanLoop, pa_context_get_source_info_list(context, &onSourceInfo, &state), state);
             }
 
             pa_context_disconnect(context);

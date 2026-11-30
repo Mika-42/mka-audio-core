@@ -16,6 +16,7 @@ module;
 #include <cstdint>
 #include <expected>
 #include <mutex>
+#include <limits>
 #include <stop_token>
 #include <thread>
 #include <utility>
@@ -68,7 +69,7 @@ export namespace mka::audio::core {
     class Backend {
         public:
             Backend() noexcept = default;
-            virtual ~Backend() = default;
+            virtual ~Backend() { stopDispatcher(); }
 
             Backend(const Backend&) = delete;
             Backend& operator=(const Backend&) = delete;
@@ -83,6 +84,10 @@ export namespace mka::audio::core {
             // Aucune de ces méthodes ne peut être appelée depuis le handler d'événements
             // (elles renvoient InvalidState), sinon stop() s'attendrait lui-même.
 
+            // Hors RT : réserve et valide le flux natif sans appeler ProcessFunction.
+            // Un rejet conserve Closed ; le hook doit libérer ses ressources partielles.
+            // Les paramètres sont transmis intacts ; la configuration reste figée
+            // jusqu’à close(). Une modification nécessite stop/close/open/start.
             [[nodiscard]] Result open(EndpointConfig const &endpointCfg) {
                 if (calledFromDispatcher()) return std::unexpected{ ErrorType::InvalidState };
                 std::scoped_lock lock(controlMutex_);
@@ -94,6 +99,26 @@ export namespace mka::audio::core {
                 // Valide la forme de la demande avant toute ressource native.
                 // Les limites propres au périphérique restent vérifiées par open_().
                 if (auto result = validateDirection(endpointCfg); !result) return result;
+                switch (endpointCfg.format) {
+                    case Format::Int16: case Format::Int24: case Format::Int32:
+                    case Format::Float32: case Format::Float64: break;
+                    default: return std::unexpected{ErrorType::FormatNotSupported};
+                }
+                if (endpointCfg.sampleRate == 0) return std::unexpected{ErrorType::SampleRateNotSupported};
+                if (endpointCfg.bufferSize == 0) return std::unexpected{ErrorType::BufferSizeNotSupported};
+                // Guard native signed channel counts, pointer tables and transport
+                // byte lengths before invoking hooks or allocating scratch memory.
+                constexpr auto maxChannels = std::numeric_limits<int>::max();
+                for (const auto channels : {endpointCfg.inputChannels, endpointCfg.outputChannels}) {
+                    if (channels > static_cast<std::uint32_t>(maxChannels)
+                        || channels > std::numeric_limits<std::size_t>::max() / sizeof(float*))
+                        return std::unexpected{ErrorType::ChannelsNotSupported};
+                    if (channels == 0) continue;
+                    const auto maxSamples = std::numeric_limits<std::uint32_t>::max() / sizeof(float);
+                    if (endpointCfg.bufferSize > maxSamples / channels
+                        || endpointCfg.bufferSize > std::numeric_limits<std::size_t>::max() / sizeof(float) / channels)
+                        return std::unexpected{ErrorType::BufferSizeNotSupported};
+                }
 
                 return guarded([&] { return open_(endpointCfg); }).and_then([&]() -> Result {
                     state = State::Open;
@@ -188,9 +213,15 @@ export namespace mka::audio::core {
                 });
             }
 
-            // Ne dépend pas de l'état : pas de verrou. Une exception donne une liste vide.
+            // Découverte HORS RT : peut allouer et contacter le serveur audio.
+            // Renvoie un instantané par valeur, pas une réservation ni une preuve
+            // d’ouvrabilité. Une liste vide peut indiquer absence ou échec de découverte.
+            // Sérialisée avec les contrôles ; une exception ou un appel depuis le
+            // dispatcher donne une liste vide (évite un cycle avec stop/join).
             [[nodiscard]] std::vector<Endpoint> getEndPoints() const noexcept {
+                if (calledFromDispatcher()) return {};
                 try {
+                    std::scoped_lock lock(controlMutex_);
                     return getEndPoints_();
                 } catch (...) {
                     return {};
@@ -263,10 +294,11 @@ export namespace mka::audio::core {
 
             static inline thread_local const Backend* dispatchingFor_ = nullptr;
 
-            std::mutex controlMutex_;
+            mutable std::mutex controlMutex_;
 
             static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
             static_assert(std::atomic<bool>::is_always_lock_free);
+            static_assert(std::atomic<std::uint8_t>::is_always_lock_free);
 
             static constexpr std::chrono::milliseconds kDispatchPeriod{10};
 
@@ -285,6 +317,9 @@ export namespace mka::audio::core {
                 }
             }
 
+        protected:
+            // Derived destructors must join event delivery before destroying their
+            // resources, then quiesce native audio before releasing buffers.
             void stopDispatcher() noexcept {
                 try {
                     if (dispatcher_.joinable()) {
@@ -296,6 +331,7 @@ export namespace mka::audio::core {
                 }
             }
 
+        private:
             void dispatchLoop(const std::stop_token& stopToken) noexcept {
                 dispatchingFor_ = this;   // marque ce thread : voir calledFromDispatcher()
                 std::uint64_t lastXRuns = 0;
@@ -311,6 +347,8 @@ export namespace mka::audio::core {
                         eventHandler_(eventUser_, Event{EventType::XRun, xruns});
                     }
 
+                    // Cancellation during a handler must not start another handler.
+                    if (stopToken.stop_requested()) break;
                     if (!failedSent && failed_.load(std::memory_order_acquire)) {
                         failedSent = true;
                         // Recharge après l'acquire : synchronisé avec le release de
