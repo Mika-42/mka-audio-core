@@ -31,6 +31,7 @@ public:
     bool reserved = false;
     unsigned openCalls = 0;
     void failStream() noexcept { notifyXRun(); notifyFailed(); }
+    void reportXRun() noexcept { notifyXRun(); }
     void reportRealtime(bool yes) noexcept { notifyRealtime(yes); }
 protected:
     std::vector<Endpoint> getEndPoints_() const override { return {}; }
@@ -267,18 +268,21 @@ TEST(Sprint02Shutdown, StopJoinsInFlightHandlerAndCancelsRemainingDelivery) {
         auto& g = *static_cast<Gate*>(user);
         if (e.type == EventType::Failed) { ++g.failures; return; }
         g.entered = true;
-        while (!g.release.load()) std::this_thread::yield();
+        g.release.wait(false);
     }, &gate));
     ASSERT_TRUE(b.open(testEndpointConfig()));
     ASSERT_TRUE(b.start());
-    b.failStream();
+    b.reportXRun();
     const auto deadline = std::chrono::steady_clock::now() + 2s;
     while (!gate.entered.load() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+    // Queue the failure only after the XRun handler has started.
+    b.failStream();
     std::atomic<bool> stopped{false};
     std::thread control([&] { stopped = b.stop().has_value(); });
     std::this_thread::sleep_for(20ms);
     const bool waitedForHandler = !stopped.load();
     gate.release = true;
+    gate.release.notify_one();
     control.join();
     EXPECT_TRUE(gate.entered.load());
     EXPECT_TRUE(waitedForHandler);
