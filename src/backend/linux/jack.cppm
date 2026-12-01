@@ -207,6 +207,12 @@ namespace mka::audio::core {
             if (jack_set_process_callback(client_, &JACK::onProcess, this) != 0)
                 return fail(ErrorType::ConfigurationFailed);
 
+            // PipeWire's JACK library publishes the initial quantum during
+            // jack_activate when a buffer-size callback is registered. We use
+            // JACK's buffers directly, so the notification requires no resize.
+            if (jack_set_buffer_size_callback(client_, +[](jack_nframes_t, void*) { return 0; }, nullptr) != 0)
+                return fail(ErrorType::ConfigurationFailed);
+
             if (jack_set_xrun_callback(client_, &JACK::onXRun, this) != 0)
                 return fail(ErrorType::ConfigurationFailed);
 
