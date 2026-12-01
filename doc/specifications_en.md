@@ -364,25 +364,32 @@ These implementation details must remain isolated from the rest of the applicati
 
 ## 13. Error Handling
 
-Errors must be explicit and deterministic.
 
-Examples include:
+`Result` is exactly `std::expected<void, ErrorType>`. Success is `Result{}` and
+failure is `std::unexpected{ErrorType::...}`; there is no `None` enumerator.
+`open`, `start`, `stop`, `close`, `setProcessFunction` and `setEventHandler` return it.
 
-```cpp
-None
-InvalidArgument
-NotFound
-AlreadyExists
-UnsupportedConfiguration
-DeviceOpenFailed
-HardwareSetupFailed
-PollSetupFailed
-PollDescriptorsFailed
-WouldBlock
-XRun
-```
+| ErrorType | Meaning |
+| --- | --- |
+| InvalidState | Operation forbidden in the current lifecycle state or from the event dispatcher. |
+| EndpointUnavailable | Endpoint/server absent, inaccessible or disconnected. |
+| FormatNotSupported | Unknown or unsupported requested stream format. |
+| ChannelsNotSupported | Inconsistent direction/counts or unsupported channel count. |
+| SampleRateNotSupported | Zero rate or requested stream rate not provided exactly. |
+| BufferSizeNotSupported | Zero size or unsupported backend transport parameter. |
+| ConfigurationFailed | Other native setup failure, unknown direction, or exception from a control hook. |
 
-In particular, an unsupported stream configuration must result in an explicit error rather than an automatic configuration change.
+Lifecycle guards run first. Common configuration validation runs before native
+resources are acquired. Do not rely on a backend-independent ordering of other
+errors when multiple fields are invalid. Hook errors are forwarded unchanged;
+hook exceptions become `ConfigurationFailed`, without advancing the lifecycle
+state. Native hooks must release any partially acquired resource on failure.
+
+Asynchronous xruns and stream loss use `Status::xruns` / `Status::failed` and
+`EventType::XRun` / `EventType::Failed`, not Result returns from a callback.
+After stream loss, the control thread calls `stop()` then `close()` before
+reopening. A realtime-priority refusal is a `RealtimeState::No` fallback, not an
+opening error. Discovery errors retain the existing empty-vector convention.
 
 ## 14. Acceptance Criteria
 
@@ -441,3 +448,64 @@ is `{nullptr, 0}`. Input is read-only and does not alias writable output. Output
 starts as silence on every callback; write only `[0, frames)`. Without a callback,
 output stays silent. Keep `user` alive until `stop()` returns, which quiesces the
 callback. Control methods cannot be called from the audio callback.
+
+## Strict stream configuration
+
+`open(config)` validates and reserves the native application stream before
+returning success, without invoking `ProcessFunction`. Its sample rate, format,
+direction and channel counts must match the request; no nearest-value fallback is
+allowed. A failure leaves the backend Closed and releases partial native resources.
+The configuration is immutable until `close()`; change it with
+`stop()` / `close()` / `open(newConfig)` / `start()`.
+
+Strictness concerns the application stream boundary. A sound server may convert
+between that stream and its hardware. `bufferSize` retains the backend-specific
+meaning above: period for ALSA, initial server quantum for JACK, transport latency
+request for PipeWire/PulseAudio. A latency request is not an exact hardware ring
+size, graph quantum, callback length or end-to-end latency guarantee. Native
+callback `frames` remains authoritative. JACK also rechecks the server rate and
+quantum before start, because the server can change while the client is Open.
+
+## Discovery snapshots and effective capabilities
+
+`getEndPoints() const noexcept` runs on a control thread. It may allocate and
+communicate with the audio server; `noexcept` does not make it real-time safe.
+It returns a snapshot by value and reserves no resource. A missing `input` or
+`output` means that direction was not exposed in this snapshot; it may be busy,
+unavailable or unsupported. An empty endpoint list can also mean discovery failed;
+the current interface has no separate discovery error channel.
+
+| Backend | What discovery actually reports |
+| --- | --- |
+| ALSA | Native channel bounds and independent probes of the framework’s candidate rates, formats and period sizes. Busy/unqueryable streams can be omitted. |
+| JACK | Current server rate/quantum and counts of audio ports grouped by client, with server output ports exposed as framework inputs. |
+| PipeWire | Registry node identities and generic candidates: 1–2 channels, Float32, the framework’s rate and buffer-size lists. These are not per-node EnumFormat probes. |
+| PulseAudio | Sink/source identities and reported server channel counts; Float32 plus the framework’s rate and buffer-size candidates. Server conversion may apply. |
+
+The lists are neither exhaustive hardware capabilities nor a promise that every
+combination works. `supportedSampleRates`, `supportedFormats` and
+`supportedBufferSizes` are framework candidates, not proof of device support.
+Never validate `open()` only against a cached discovery result: the native stream
+must still be checked and can explicitly reject an advertised candidate.
+
+## Duplex model by backend
+
+`Direction::Duplex` addresses **one endpoint ID** with positive, independently
+chosen input/output counts. Both directions share one configuration and one
+`AudioProcessContext` per cycle. Optional capabilities in both directions do not
+alone prove that a simultaneous opening is possible.
+
+| Backend | Endpoint ID and current duplex contract |
+| --- | --- |
+| ALSA | One PCM ID (normally `hw:X,Y`) opened for capture and playback. Both exact configurations and `snd_pcm_link` must succeed. A link failure returns `ConfigurationFailed` and closes both handles; no unsynchronized fallback. |
+| JACK | One client name whose output ports feed framework input and whose input ports receive framework output. Both port groups must have enough channels. One server cycle supplies one duplex callback. Empty ID creates unconnected client ports. |
+| PipeWire | One source or sink node name; a valid Duplex request returns `ConfigurationFailed` before native stream creation. Input and Output are supported separately. |
+| PulseAudio | One source or sink name; a valid Duplex request returns `ConfigurationFailed` before native stream creation. Empty ID selects the default device for the requested single direction. |
+| Windows | WASAPI shared-mode input/output; duplex requests are rejected. |
+| macOS | CoreAudio HAL Float32 input/output or duplex on one device/clock; no implicit aggregate device. |
+
+ALSA does not combine unrelated capture/playback devices; JACK can expose both
+port groups under the same client ID. Two unidirectional backend instances do not
+constitute a synchronized duplex stream and provide no shared clock/latency
+guarantee. Coordinating unrelated endpoints or adding duplex server backends is
+outside this contract and does not add a DSP graph to Core Audio.

@@ -364,25 +364,32 @@ Ces détails doivent rester isolés du reste de l’application.
 
 ## 13. Gestion des erreurs
 
-Les erreurs doivent être explicites et déterministes.
 
-Exemples :
+`Result` est exactement `std::expected<void, ErrorType>`. Le succès vaut `Result{}`,
+l’échec `std::unexpected{ErrorType::...}`. Il n’existe pas de valeur `None`.
+`open`, `start`, `stop`, `close`, `setProcessFunction` et `setEventHandler` retournent ce type.
 
-```cpp
-None
-InvalidArgument
-NotFound
-AlreadyExists
-UnsupportedConfiguration
-DeviceOpenFailed
-HardwareSetupFailed
-PollSetupFailed
-PollDescriptorsFailed
-WouldBlock
-XRun
-```
+| ErrorType | Signification |
+| --- | --- |
+| InvalidState | Opération interdite dans l’état courant ou depuis le dispatcher d’événements. |
+| EndpointUnavailable | Endpoint/serveur absent, inaccessible ou déconnecté. |
+| FormatNotSupported | Format inconnu ou non fourni. |
+| ChannelsNotSupported | Comptes incohérents avec la direction ou non fournis. |
+| SampleRateNotSupported | Fréquence nulle ou non fournie exactement au flux applicatif. |
+| BufferSizeNotSupported | Taille nulle ou paramètre de transport non fourni. |
+| ConfigurationFailed | Autre échec natif, direction inconnue ou exception d’un hook de contrôle. |
 
-En particulier, une configuration de stream non supportée doit produire une erreur explicite plutôt qu’une modification automatique de la configuration demandée.
+L’état est vérifié d’abord, puis les paramètres communs avant toute acquisition
+native. Ne pas supposer un ordre universel des autres erreurs si plusieurs champs
+sont invalides. Les erreurs des hooks sont transmises intactes ; leurs exceptions
+deviennent `ConfigurationFailed`, sans avancer l’état. Le hook doit libérer ses
+ressources partielles après un échec.
+
+Les xruns et pertes de flux asynchrones utilisent `Status::xruns` / `Status::failed`
+et `EventType::XRun` / `EventType::Failed`, jamais un retour Result du callback.
+Après perte de flux, le thread de contrôle appelle `stop()` puis `close()` avant
+de rouvrir. Un refus de priorité RT entraîne `RealtimeState::No`, sans échec
+d’ouverture. La découverte conserve sa convention de liste vide en cas d’échec.
 
 ## 14. Critères d’acceptation
 
@@ -442,3 +449,63 @@ seule et ne recouvre pas la sortie. La sortie commence au silence à chaque appe
 écrire uniquement dans `[0, frames)`. Sans callback, la sortie reste silencieuse.
 `user` doit rester vivant jusqu’au retour de `stop()`, qui attend la fin du
 callback. Les méthodes de contrôle sont interdites depuis le callback audio.
+
+## Configuration strictement appliquée
+
+`open(config)` valide et réserve le flux applicatif natif avant de réussir, sans
+appeler `ProcessFunction`. Fréquence, format, direction et comptes de canaux doivent
+correspondre à la demande, sans approximation. Un échec conserve Closed et libère
+les ressources partielles. La configuration est immuable jusqu’à `close()` ; la
+modifier exige `stop()` / `close()` / `open(newConfig)` / `start()`.
+
+Cette exactitude concerne la frontière du flux applicatif : un serveur audio peut
+convertir entre ce flux et son matériel. `bufferSize` conserve son sens par backend :
+période ALSA, quantum initial JACK, demande de latence PipeWire/PulseAudio. Une
+demande de latence ne garantit ni un ring matériel exact, ni le quantum du graphe,
+ni la taille du callback, ni la latence de bout en bout. `frames` fait foi à chaque
+callback. JACK revérifie fréquence et quantum avant start, le serveur pouvant
+changer pendant que le client est Open.
+
+## Capacités détectées et capacités effectives
+
+`getEndPoints() const noexcept` s’exécute sur le thread de contrôle : cette méthode
+peut allouer et communiquer avec le serveur audio ; `noexcept` ne la rend pas RT.
+Elle retourne un instantané par valeur, sans réserver de ressource. L’absence de
+`input` ou `output` signifie que la direction n’était pas exposée lors de cette
+découverte (occupée, indisponible ou non supportée). Une liste vide peut aussi
+signifier un échec de découverte ; l’interface ne possède pas de canal d’erreur
+séparé pour cette opération.
+
+| Backend | Origine réelle des capacités |
+| --- | --- |
+| ALSA | Bornes natives des canaux et sondes indépendantes des fréquences, formats et périodes candidats du framework. Les flux occupés/non interrogeables peuvent être omis. |
+| JACK | Fréquence/quantum actuels du serveur et nombre de ports audio regroupés par client ; une sortie serveur devient une entrée du framework. |
+| PipeWire | Identités du registre et candidats génériques : 1–2 canaux, Float32, listes de fréquences/buffers du framework. Aucune sonde EnumFormat fine par nœud. |
+| PulseAudio | Identités sink/source et comptes de canaux rapportés par le serveur ; Float32 et candidats fréquence/buffer du framework. Le serveur peut convertir. |
+
+Ces listes ne sont ni exhaustives ni une garantie de compatibilité de toutes leurs
+combinaisons. `supportedSampleRates`, `supportedFormats` et `supportedBufferSizes`
+sont des candidats du framework, pas une preuve de support matériel. `open()` doit
+revérifier le flux natif et peut refuser explicitement un candidat annoncé.
+
+## Modèle duplex par backend
+
+`Direction::Duplex` désigne **un seul ID d’endpoint**, avec des comptes entrée/sortie
+strictement positifs choisis indépendamment. Les deux sens partagent une seule
+configuration et un seul `AudioProcessContext` par cycle. Deux capacités optionnelles
+présentes ne prouvent pas à elles seules qu’une ouverture simultanée est possible.
+
+| Backend | Identité et contrat duplex actuel |
+| --- | --- |
+| ALSA | Un ID PCM (normalement `hw:X,Y`) ouvert en capture et lecture. Les deux configurations exactes et `snd_pcm_link` doivent réussir. Sinon `ConfigurationFailed` et fermeture des deux handles, sans repli non synchronisé. |
+| JACK | Un nom de client : ses ports de sortie alimentent l’entrée du framework et ses ports d’entrée reçoivent sa sortie. Les deux groupes doivent contenir assez de canaux. Un cycle serveur fournit un callback duplex. ID vide : ports client non connectés. |
+| PipeWire | Un nom de nœud source ou sink. Une demande Duplex valide retourne `ConfigurationFailed` avant création native. Input et Output sont supportés séparément. |
+| PulseAudio | Un nom de source ou sink. Une demande Duplex valide retourne `ConfigurationFailed` avant création native. ID vide : périphérique par défaut du sens demandé. |
+| Windows | WASAPI partagé en entrée ou sortie ; les demandes duplex sont rejetées. |
+| macOS | CoreAudio HAL Float32 en entrée/sortie ou duplex sur un seul périphérique/horloge ; aucun périphérique agrégé implicite. |
+
+ALSA ne combine pas des périphériques capture/lecture distincts ; JACK regroupe les
+deux sens sous un même client. Deux instances unidirectionnelles ne constituent pas
+un stream duplex synchronisé et ne garantissent ni horloge ni latence communes.
+La coordination d’endpoints indépendants et le duplex des backends serveur restent
+hors de ce contrat ; aucun graphe DSP n’est ajouté au Core.

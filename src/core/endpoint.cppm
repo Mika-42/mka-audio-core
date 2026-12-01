@@ -14,6 +14,10 @@ export namespace mka::audio::core {
     // Duplex : les deux comptes sont > 0 ; le backend doit supporter les deux sens.
     enum class Direction { Input, Output, Duplex };
 
+    // Instantané indicatif : les listes ne garantissent ni toutes les valeurs
+    // possibles, ni le produit cartésien de leurs combinaisons. Elles peuvent
+    // provenir de sondes natives (ALSA/JACK) ou de candidats (PipeWire/PulseAudio).
+    // L’état du serveur/périphérique peut changer ; open() revalide le flux réel.
     struct StreamCapabilities {
         std::uint32_t minChannels;
         std::uint32_t maxChannels;
@@ -33,8 +37,14 @@ export namespace mka::audio::core {
         std::optional<StreamCapabilities> output;
     };
 
+    // Demande immuable pendant l’ouverture : ni approximation de fréquence,
+    // ni substitution de format/canaux. open() vérifie le flux natif avant succès.
+    // Les capacités de découverte ne remplacent jamais cette validation.
     struct EndpointConfig {
         std::string id;
+        // Duplex désigne UN endpoint et UN callback avec les deux sens.
+        // ALSA : PCM liés ; JACK : ports du même client. PipeWire/PulseAudio
+        // rejettent actuellement Duplex avec ConfigurationFailed.
         Direction direction;
 
         std::uint32_t inputChannels;
@@ -48,3 +58,17 @@ export namespace mka::audio::core {
         BufferSize bufferSize;
     };
 }
+
+#if defined(__MINGW32__) && defined(__GNUC__) && !defined(__clang__) && __GNUC__ == 15
+namespace {
+// GCC 15/COFF can omit implicit aggregate destructors needed by module consumers.
+// Emit them in their owning module without declaring special members, which
+// would suppress implicit moves. Keep this unused anchor uninlined in Release.
+[[gnu::used, gnu::optimize("O0")]]
+void emitEndpointDestructors(mka::audio::core::Endpoint* endpoint,
+                            mka::audio::core::StreamCapabilities* capabilities) noexcept {
+    endpoint->~Endpoint();
+    capabilities->~StreamCapabilities();
+}
+}
+#endif
