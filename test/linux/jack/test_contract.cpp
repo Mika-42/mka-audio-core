@@ -7,6 +7,7 @@
 #include <gtest/gtest.h>
 import mka.audio.backend.abstract;
 import mka.audio.backend.jack;
+import mka.audio.diagnostics;
 
 namespace {
 using namespace mka::audio::core;
@@ -62,7 +63,8 @@ TEST_F(JackNativeContract, OpenRejectsDifferentNativeRateAndQuantumAndCanRetry) 
 }
 TEST_F(JackNativeContract, ReconfigurationDuringActivationRollsBackAndQuiescesCallbacks) {
     for (const auto injected : {Fault::RateOnActivate, Fault::QuantumOnActivate}) {
-        JACK b; std::atomic<unsigned> calls{0};
+        std::atomic<unsigned> calls{0};
+        JACK b;
         ASSERT_TRUE(b.setProcessFunction(+[](void* u, const AudioProcessContext&) noexcept { ++*static_cast<std::atomic<unsigned>*>(u); }, &calls));
         ASSERT_TRUE(b.open(cfg));
         activated = false; fault = injected;
@@ -71,7 +73,9 @@ TEST_F(JackNativeContract, ReconfigurationDuringActivationRollsBackAndQuiescesCa
         const auto count = calls.load(); std::this_thread::sleep_for(30ms);
         EXPECT_EQ(calls.load(), count);
         fault = Fault::None;
-        ASSERT_TRUE(b.start()); ASSERT_TRUE(b.stop()); ASSERT_TRUE(b.close());
+        const auto retried = b.start();
+        ASSERT_TRUE(retried) << errorName(retried.error());
+        ASSERT_TRUE(b.stop()); ASSERT_TRUE(b.close());
     }
 }
 TEST_F(JackNativeContract, CallbackUsesTheServersRealFrameCount) {
@@ -135,28 +139,49 @@ TEST_F(JackNativeContract, PortsRouteEachChannelOneToOneAndReconnectAfterStop) {
     ASSERT_TRUE(b.open(cfg));
     for (int cycle = 0; cycle < 2; ++cycle) {
         peer.matchingCycles = 0;
-        ASSERT_TRUE(b.start());
+        const auto started = b.start();
+        ASSERT_TRUE(started) << errorName(started.error());
         EXPECT_TRUE(waitFor([&] { return peer.matchingCycles.load() > 10; }));
         EXPECT_EQ(jack_port_connected_to(peer.sources[0], "mka-audio:in_1"),1);
         EXPECT_EQ(jack_port_connected_to(peer.sources[0], "mka-audio:in_2"),0);
         EXPECT_EQ(jack_port_connected_to(peer.sinks[1], "mka-audio:out_2"),1);
         ASSERT_TRUE(b.stop());
-        EXPECT_EQ(jack_port_connected(peer.sources[0]),0);
-        EXPECT_EQ(jack_port_connected(peer.sinks[1]),0);
+        // The peer observes graph updates asynchronously on some JACK servers.
+        EXPECT_TRUE(waitFor([&] {
+            return jack_port_connected(peer.sources[0]) == 0 && jack_port_connected(peer.sources[1]) == 0
+                && jack_port_connected(peer.sinks[0]) == 0 && jack_port_connected(peer.sinks[1]) == 0;
+        })) << "Routes still visible after stop";
     }
     ASSERT_TRUE(b.close());
-    EXPECT_EQ(jack_port_by_name(probe,"mka-audio:in_1"),nullptr);
+    EXPECT_TRUE(waitFor([&] { return jack_port_by_name(probe, "mka-audio:in_1") == nullptr; }));
 }
 TEST_F(JackNativeContract, PortRegistrationAndRoutingFailuresRollbackAndAllowRetry) {
+    auto* firstSink = jack_port_register(probe, "to_1", JACK_DEFAULT_AUDIO_TYPE, JackPortIsInput, 0);
+    auto* secondSink = jack_port_register(probe, "to_2", JACK_DEFAULT_AUDIO_TYPE, JackPortIsInput, 0);
+    ASSERT_NE(firstSink, nullptr);
+    ASSERT_NE(secondSink, nullptr);
+    ASSERT_EQ(jack_activate(probe), 0);
+
     JACK b;
+    cfg.id = jack_get_client_name(probe);
+    registrations = 0;
     fault = Fault::RegisterPort;
     const auto open = b.open(cfg); ASSERT_FALSE(open); EXPECT_EQ(open.error(),ErrorType::ConfigurationFailed);
-    EXPECT_EQ(jack_port_by_name(probe,"mka-audio:out_1"),nullptr);
-    fault = Fault::None; cfg.id = "system";
-    ASSERT_TRUE(b.open(cfg));
+    EXPECT_TRUE(waitFor([&] { return jack_port_by_name(probe, "mka-audio:out_1") == nullptr; }));
+    fault = Fault::None;
+    const auto reopened = b.open(cfg);
+    ASSERT_TRUE(reopened) << errorName(reopened.error());
     fault = Fault::ConnectPort; connections = 0;
     const auto started = b.start(); ASSERT_FALSE(started); EXPECT_EQ(started.error(),ErrorType::EndpointUnavailable);
     fault = Fault::None;
-    ASSERT_TRUE(b.start()); ASSERT_TRUE(b.stop()); ASSERT_TRUE(b.close());
-    EXPECT_EQ(jack_port_by_name(probe,"mka-audio:out_1"),nullptr);
+    EXPECT_TRUE(waitFor([&] {
+        return jack_port_connected(firstSink) == 0 && jack_port_connected(secondSink) == 0;
+    })) << "Routes still visible after failed start";
+    const auto retried = b.start();
+    ASSERT_TRUE(retried) << errorName(retried.error());
+    EXPECT_TRUE(waitFor([&] {
+        return jack_port_connected(firstSink) == 1 && jack_port_connected(secondSink) == 1;
+    })) << "Retry did not connect both peer ports";
+    ASSERT_TRUE(b.stop()); ASSERT_TRUE(b.close());
+    EXPECT_TRUE(waitFor([&] { return jack_port_by_name(probe, "mka-audio:out_1") == nullptr; }));
 }
